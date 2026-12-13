@@ -335,6 +335,10 @@ textarea.code{width:100%;min-height:120px;font-size:12px;font-family:ui-monospac
     <h2>Sicurezza</h2>
     <div class="card">
       <p class="note" style="margin-top:0">I dati sono cifrati con il tuo PIN. L'app si blocca da sola se resta in background per più di 2 minuti.</p>
+      <div id="bioBox" class="hidden" style="margin-bottom:12px">
+        <button class="btn block" id="bioToggle">Attiva sblocco con impronta</button>
+        <p class="note" id="bioNote" style="margin-bottom:0"></p>
+      </div>
       <div class="btn-row" style="margin-top:0">
         <button class="btn" id="pinChange">Cambia PIN</button>
         <button class="btn" id="lockNowSet">Blocca ora</button>
@@ -425,6 +429,7 @@ textarea.code{width:100%;min-height:120px;font-size:12px;font-family:ui-monospac
     <input type="password" id="pin2" autocomplete="off" aria-label="Ripeti il PIN" class="hidden">
     <label class="chk hidden" id="alphaWrap"><input type="checkbox" id="alpha"> Usa anche lettere (più sicuro)</label>
     <p class="err" id="lockErr" role="alert"></p>
+    <button class="btn primary block hidden" id="lockBio" style="margin-bottom:10px">Sblocca con l'impronta</button>
     <button class="btn primary block" id="lockGo">Sblocca</button>
     <button class="btn quickbtn block hidden" id="lockQuick">+ Segna una spesa al volo</button>
     <button class="linkbtn" id="lockForgot">Ho dimenticato il PIN</button>
@@ -1164,6 +1169,7 @@ $("sExport").onclick=()=>exportMonth($("sMonth").value);
 
 /* ---------- Altro ---------- */
 function renderSettings(){
+  renderBio();
   $("accList").innerHTML=sortedAccs().map(a=>{
     const n=S.tx.filter(t=>t.account===a.id||t.to===a.id).length;
     const canDel=!n&&!DEFAULT_ACC.some(d=>d.id===a.id);
@@ -1316,7 +1322,7 @@ $("impGo").onclick=doImport; $("matchGo").onclick=confirmMatches;
 let lockMode="unlock", legacy=null, fails=0, waitUntil=0, hiddenAt=0, pendingAfterUnlock=null;
 // Se l'app si blocca mentre si sceglie un file (il selettore manda la pagina in background), il file viene elaborato dopo lo sblocco
 function afterUnlock(fn){ if(CK) fn(); else { pendingAfterUnlock=fn; toast("Sblocca l'app per continuare"); } }
-function showLock(){
+function showLock(auto){
   const st=readStored();
   if(st&&st.enc){ lockMode="unlock"; NUM=st.num!==false; }
   else { lockMode="setup"; legacy=(st&&Array.isArray(st.tx))?st:null; NUM=true; }
@@ -1331,7 +1337,11 @@ function showLock(){
   $("alpha").checked=false; setPinKeyboard();
   $("pin1").value=""; $("pin2").value=""; $("lockErr").textContent="";
   $("lock").classList.remove("hidden");
-  setTimeout(()=>$("pin1").focus(),60);
+  const bio=!setup&&bioReady();
+  $("lockBio").classList.toggle("hidden",!bio);
+  $("lockGo").className="btn block "+(bio?"":"primary");
+  if(bio&&auto) setTimeout(bioUnlock,250);
+  else if(!bio) setTimeout(()=>$("pin1").focus(),60);
 }
 function setPinKeyboard(){ const m=(lockMode==="setup"?!$("alpha").checked:NUM)?"numeric":"text"; $("pin1").setAttribute("inputmode",m); $("pin2").setAttribute("inputmode",m); }
 $("alpha").onchange=setPinKeyboard;
@@ -1379,8 +1389,7 @@ async function lockGo(){
   if(!p1){ err.textContent="Inserisci il PIN."; return; }
   err.textContent="Verifica…"; $("lockGo").disabled=true;
   try{
-    const r=await decryptPack(p1,readStored());
-    CK=r.key; SALT=r.salt; S=normalize(r.data); unlocked();
+    await openWithPin(p1);
   }catch(e){
     fails++; if(fails>=5){ waitUntil=Date.now()+30000; fails=0; }
     err.textContent="PIN errato."; $("pin1").value=""; $("pin1").focus();
@@ -1388,13 +1397,90 @@ async function lockGo(){
   $("lockGo").disabled=false;
 }
 $("lockGo").onclick=lockGo;
+async function openWithPin(pin){ const r=await decryptPack(pin,readStored()); CK=r.key; SALT=r.salt; S=normalize(r.data); unlocked(); }
+
+/* ---------- Sblocco con impronta (WebAuthn + estensione PRF) ----------
+   La passkey del telefono restituisce, solo dopo impronta o blocco schermo, un segreto di 32 byte (PRF).
+   Da quel segreto ricavo una chiave AES che cifra il PIN; il PIN cifrato sta in localStorage.
+   Senza impronta il PIN non si legge; i dati restano cifrati col PIN come prima (formato invariato). */
+const BIOKEY=KEY+"-impronta";
+const bioCapable=()=>!!(window.PublicKeyCredential&&navigator.credentials&&window.isSecureContext&&location.protocol==="https:");
+const bioReady=()=>{ const b=readJSON(BIOKEY); return bioCapable()&&!!(b&&b.cred&&b.ct); };
+async function prfKey(secret){
+  const base=await crypto.subtle.importKey("raw",secret,"HKDF",false,["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:new Uint8Array(0),info:enc.encode("conti-casa-impronta-v1")},base,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+}
+async function prfEval(credId,salt){
+  const cred=await navigator.credentials.get({publicKey:{challenge:crypto.getRandomValues(new Uint8Array(32)),
+    allowCredentials:[{type:"public-key",id:credId}],userVerification:"required",timeout:60000,
+    extensions:{prf:{eval:{first:salt}}}}});
+  const r=cred&&cred.getClientExtensionResults().prf;
+  if(!r||!r.results||!r.results.first) throw new Error("noprf");
+  return r.results.first;
+}
+async function bioEnable(pin){
+  if(!bioCapable()) throw new Error("nocap");
+  const salt=crypto.getRandomValues(new Uint8Array(32));
+  const cred=await navigator.credentials.create({publicKey:{
+    rp:{name:"Conti di casa"},
+    user:{id:crypto.getRandomValues(new Uint8Array(16)),name:"Conti di casa",displayName:"Conti di casa"},
+    challenge:crypto.getRandomValues(new Uint8Array(32)),
+    pubKeyCredParams:[{type:"public-key",alg:-7},{type:"public-key",alg:-257}],
+    authenticatorSelection:{authenticatorAttachment:"platform",userVerification:"required",residentKey:"preferred"},
+    timeout:60000, extensions:{prf:{eval:{first:salt}}}}});
+  const ext=cred.getClientExtensionResults().prf||{};
+  if(!ext.enabled&&!(ext.results&&ext.results.first)) throw new Error("noprf");
+  const credId=new Uint8Array(cred.rawId);
+  const secret=(ext.results&&ext.results.first)||await prfEval(credId,salt); // alcuni telefoni danno il segreto solo al secondo tocco
+  const k=await prfKey(secret), iv=crypto.getRandomValues(new Uint8Array(12));
+  const ct=await crypto.subtle.encrypt({name:"AES-GCM",iv},k,enc.encode(JSON.stringify({pin})));
+  localStorage.setItem(BIOKEY,JSON.stringify({v:1,cred:b64(credId),salt:b64(salt),iv:b64(iv),ct:b64(ct)}));
+}
+function bioOff(){ try{ localStorage.removeItem(BIOKEY); }catch(e){} }
+let bioBusy=false;
+async function bioUnlock(){
+  if(bioBusy||CK) return; const b=readJSON(BIOKEY); if(!b) return;
+  bioBusy=true; const err=$("lockErr"); err.textContent="";
+  try{
+    const secret=await prfEval(unb64(b.cred),unb64(b.salt));
+    const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:unb64(b.iv)},await prfKey(secret),unb64(b.ct));
+    const pin=JSON.parse(dec.decode(pt)).pin;
+    err.textContent="Apertura…";
+    try{ await openWithPin(pin); err.textContent=""; }
+    catch(e){ bioOff(); $("lockBio").classList.add("hidden"); $("lockGo").className="btn primary block"; err.textContent="Il PIN è cambiato: sblocca con il PIN e riattiva l'impronta da Altro."; }
+  }catch(e){
+    err.textContent=e&&e.name==="NotAllowedError"?"":"Impronta non disponibile ora: usa il PIN.";
+    setTimeout(()=>$("pin1").focus(),60);
+  }
+  bioBusy=false;
+}
+$("lockBio").onclick=bioUnlock;
+async function renderBio(){
+  const box=$("bioBox"); if(!bioCapable()){ box.classList.add("hidden"); return; }
+  let ok=true; try{ ok=await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); }catch(e){}
+  box.classList.toggle("hidden",!ok&&!bioReady());
+  const on=bioReady();
+  $("bioToggle").textContent=on?"Disattiva sblocco con impronta":"Attiva sblocco con impronta";
+  $("bioNote").textContent=on?"Attivo su questo telefono. Il PIN funziona sempre come alternativa.":"Apri l'app con l'impronta (o con il blocco schermo del telefono). Il PIN resta valido.";
+}
+$("bioToggle").onclick=async()=>{
+  if(bioReady()){
+    if(!await ask({title:"Disattivare l'impronta?",text:"Per aprire l'app servirà di nuovo il PIN.",ok:"Disattiva"})) return;
+    bioOff(); renderBio(); toast("Sblocco con impronta disattivato"); return;
+  }
+  const pin=await ask({title:"Conferma il PIN",text:"Serve una volta sola per collegare l'impronta.",input:true,numeric:NUM,ok:"Avanti"}); if(pin==null) return;
+  try{ await saveChain; await decryptPack(pin,readStored()); }catch(e){ toast("PIN errato"); return; }
+  try{ await bioEnable(pin); toast("Fatto: dalla prossima volta basta l'impronta"); }
+  catch(e){ bioOff(); toast(e&&e.message==="noprf"?"Questo telefono o browser non supporta lo sblocco con impronta per le app web":(e&&e.name==="NotAllowedError"?"Annullato":"Non sono riuscito ad attivare l'impronta")); }
+  renderBio();
+};
 $("lockQuick").onclick=openLockedSheet;
 $("pin1").addEventListener("keydown",e=>{ if(e.key==="Enter"){ if(lockMode==="setup"&&!$("pin2").value) $("pin2").focus(); else lockGo(); } });
 $("pin2").addEventListener("keydown",e=>{ if(e.key==="Enter") lockGo(); });
 $("lockForgot").onclick=async()=>{
   if(!await ask({title:"PIN dimenticato",text:"Senza PIN i dati salvati non si possono leggere in nessun modo. Puoi solo cancellarli e ricominciare, poi eventualmente ripristinare un backup di cui ricordi il PIN.",ok:"Cancella e ricomincia",danger:true})) return;
   try{ localStorage.removeItem(KEY); localStorage.removeItem(INBOX); localStorage.removeItem(PUBKEY); }catch(e){}
-  showLock();
+  bioOff(); showLock();
 };
 async function lockNow(){
   if(!CK) return;
@@ -1404,7 +1490,7 @@ async function lockNow(){
 $("lockNowTop").onclick=lockNow; $("lockNowSet").onclick=lockNow;
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden) hiddenAt=Date.now();
-  else if(CK&&hiddenAt&&Date.now()-hiddenAt>120000) lockNow();
+  else if(CK&&hiddenAt&&Date.now()-hiddenAt>120000) lockNow().then(()=>{ if(bioReady()) setTimeout(bioUnlock,250); });
 });
 $("pinChange").onclick=async()=>{
   const cur=await ask({title:"PIN attuale",input:true,numeric:NUM,ok:"Avanti"}); if(cur==null) return;
@@ -1415,9 +1501,10 @@ $("pinChange").onclick=async()=>{
   if(n1!==n2){ toast("I due PIN non coincidono"); return; }
   NUM=/^\d+$/.test(n1); SALT=crypto.getRandomValues(new Uint8Array(16)); CK=await deriveKey(n1,SALT);
   await save(); toast("PIN cambiato. I vecchi backup restano con il vecchio PIN.");
+  if(bioReady()){ bioOff(); try{ await bioEnable(n1); toast("PIN cambiato e impronta aggiornata"); }catch(e){ toast("PIN cambiato. Riattiva l'impronta da Altro"); } renderBio(); }
 };
 
-showLock();
+showLock(!/^#(spesa|nuova|al-?volo)/i.test(location.hash));
 // conti.html#spesa apre subito il foglio "al volo" (comodo come collegamento sulla schermata Home)
 function quickFromHash(){
   if(!/^#(spesa|nuova|al-?volo)/i.test(location.hash)) return;

@@ -337,6 +337,7 @@ textarea.code{width:100%;min-height:120px;font-size:12px;font-family:ui-monospac
     <div id="sYearView" class="hidden">
       <div class="filters"><select id="sYear" aria-label="Anno" class="yearsel"></select></div>
       <div class="kpis" id="yKpi"></div>
+      <p class="note" id="yKpiNote"></p>
       <h2>Mese per mese</h2>
       <div class="card">
         <p class="note" id="yChartNote" style="margin:0 0 8px">Tocca un mese per aprirlo.</p>
@@ -1251,8 +1252,8 @@ function renderYear(){
   // confronto con lo stesso periodo dell'anno prima
   const cut=cur?today.slice(5):"12-31";
   const ps=statsOf(S.tx.filter(t=>+t.date.slice(0,4)===Y-1&&t.date.slice(5)<=cut));
-  const lbl=cur?"stesso periodo "+(Y-1):String(Y-1);
-  const d=(a,b)=>!b?(a?"nessun dato nel "+(Y-1):""):((a>=b?"+":"")+Math.round((a-b)/b*100)+"% rispetto a "+lbl);
+  const lbl=String(Y-1);
+  const d=(a,b)=>!b?(a?"nessun dato nel "+(Y-1):""):((a>=b?"+":"")+Math.round((a-b)/b*100)+"% rispetto al "+lbl+(cur?"*":""));
   const days=elapsedDays(Y+"-01-01",Y+"-12-31");
   const months=[]; for(let i=1;i<=12;i++){ const m=Y+"-"+String(i).padStart(2,"0"); months.push({m,v:S.tx.filter(t=>t.type==="spesa"&&t.date.slice(0,7)===m).reduce((s,t)=>s+t.amount,0),future:m>monthNow()}); }
   const nM=months.filter(x=>!x.future).length||1, top=months.reduce((b,x)=>x.v>b.v?x:b,{v:0});
@@ -1265,6 +1266,7 @@ function renderYear(){
   h+=kpi("Pagato in contanti",pct(st.cashOut,st.out),st.cashOut?fmt(st.cashOut):"");
   h+=kpi("Prelievi",fmt(st.atm),st.nOut?st.nOut+" spese segnate":"");
   $("yKpi").innerHTML=h;
+  $("yKpiNote").textContent=cur?"* confronto con lo stesso periodo dell'anno scorso (fino al "+today.slice(8,10)+"/"+today.slice(5,7)+")":"";
   // grafico mese per mese
   const max=Math.max(...months.map(x=>x.v)), avg=st.out/nM, H=126;
   let c='<div class="mtip" id="yTip"></div>';
